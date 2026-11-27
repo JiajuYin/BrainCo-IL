@@ -548,7 +548,8 @@ class Module(nn.Module):
 
         no_remat_k = int(os.environ.get("BRAINCO_OPT_GEMMA_NO_REMAT_LAYERS", "0") or "0")
         hoist_bf16 = os.environ.get("BRAINCO_OPT_HOIST_BF16", "0") == "1"
-        if (no_remat_k > 0 or hoist_bf16) and not self.is_mutable_collection("params") and kv_cache is None:
+        remat_mode_env = os.environ.get("BRAINCO_OPT_GEMMA_REMAT", "").strip()
+        if (no_remat_k > 0 or hoist_bf16 or remat_mode_env in ("save_mlp", "save_mlp_only")) and not self.is_mutable_collection("params") and kv_cache is None:
             layer_params = self.variables["params"]["layers"]
             if hoist_bf16:
                 target_dt = jnp.dtype(self.embed_dtype)
