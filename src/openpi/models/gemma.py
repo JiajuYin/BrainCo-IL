@@ -27,6 +27,7 @@ We follow this einsum axis naming convention:
 
 from collections.abc import Sequence
 import dataclasses
+import os
 from typing import Literal, TypeAlias
 
 import einops
@@ -247,6 +248,8 @@ class Attention(nn.Module):
             else:
                 out.append(None)
 
+        if os.environ.get("BRAINCO_OPT_GEMMA_REMAT", "") == "save_attn":
+            out = jax.tree.map(lambda t: jax.ad_checkpoint.checkpoint_name(t, "attn_out") if t is not None else None, out)
         return out, (k, v)
 
 
@@ -357,12 +360,30 @@ class Module(nn.Module):
             embed_dim=self.configs[0].width,  # embedder for first expert only
             name="embedder",
         )
-        block_cls = nn.remat(
-            Block,
-            prevent_cse=False,
-            static_argnums=(5,),  # 0=self, 6=deterministic
-            policy=jax.checkpoint_policies.nothing_saveable,
-        )
+        remat_mode = os.environ.get("BRAINCO_OPT_GEMMA_REMAT", "").strip()
+        if remat_mode == "none":
+            block_cls = Block
+        elif remat_mode == "save_attn":
+            block_cls = nn.remat(
+                Block,
+                prevent_cse=False,
+                static_argnums=(5,),
+                policy=jax.checkpoint_policies.save_only_these_names("attn_out"),
+            )
+        elif remat_mode:
+            block_cls = nn.remat(
+                Block,
+                prevent_cse=False,
+                static_argnums=(5,),
+                policy=getattr(jax.checkpoint_policies, remat_mode),
+            )
+        else:
+            block_cls = nn.remat(
+                Block,
+                prevent_cse=False,
+                static_argnums=(5,),  # 0=self, 6=deterministic
+                policy=jax.checkpoint_policies.nothing_saveable,
+            )
         self.layers = nn.scan(
             block_cls,
             variable_axes={"params": 0},
@@ -403,7 +424,52 @@ class Module(nn.Module):
         if adarms_cond is None:
             adarms_cond = [None] * len(self.configs)
 
-        embedded, kv_cache = self.layers(embedded, kv_cache, positions, mask, adarms_cond, deterministic)
+        no_remat_k = int(os.environ.get("BRAINCO_OPT_GEMMA_NO_REMAT_LAYERS", "0") or "0")
+        hoist_bf16 = os.environ.get("BRAINCO_OPT_HOIST_BF16", "0") == "1"
+        if (no_remat_k > 0 or hoist_bf16) and not self.is_mutable_collection("params") and kv_cache is None:
+            layer_params = self.variables["params"]["layers"]
+            if hoist_bf16:
+                target_dt = jnp.dtype(self.embed_dtype)
+                def _cast_layer_weight(path, v):
+                    pstr = "/".join(str(k.key) if hasattr(k, "key") else str(k) for k in path)
+                    if "norm" in pstr:
+                        return v
+                    return v.astype(target_dt)
+                layer_params = jax.tree_util.tree_map_with_path(_cast_layer_weight, layer_params)
+
+            depth = self.configs[0].depth
+            k_no = min(max(no_remat_k, 0), depth)
+            k_remat = depth - k_no
+            blk = Block(configs=self.configs, dropout=self.dropout, dropout_bdims=self.dropout_bdims)
+            remat_mode = os.environ.get("BRAINCO_OPT_GEMMA_REMAT", "").strip()
+            if remat_mode == "save_attn":
+                pol = jax.checkpoint_policies.save_only_these_names("attn_out")
+            elif remat_mode and remat_mode != "none":
+                pol = getattr(jax.checkpoint_policies, remat_mode)
+            else:
+                pol = jax.checkpoint_policies.nothing_saveable
+
+            def _step_raw(carry, p_i):
+                out_emb, out_kv = blk.apply({"params": p_i}, carry, None, positions, mask, adarms_cond, deterministic)
+                return out_emb, out_kv
+
+            _step_remat = jax.checkpoint(_step_raw, policy=pol, prevent_cse=False)
+
+            kv_parts = []
+            if k_remat > 0:
+                p_head = jax.tree.map(lambda x: x[:k_remat], layer_params)
+                embedded, kv_head = jax.lax.scan(_step_remat, embedded, p_head)
+                kv_parts.append(kv_head)
+            if k_no > 0:
+                p_tail = jax.tree.map(lambda x: x[k_remat:], layer_params)
+                embedded, kv_tail = jax.lax.scan(_step_raw, embedded, p_tail)
+                kv_parts.append(kv_tail)
+            if len(kv_parts) == 1:
+                kv_cache = kv_parts[0]
+            else:
+                kv_cache = jax.tree.map(lambda a, b: jnp.concatenate([a, b], axis=0), kv_parts[0], kv_parts[1])
+        else:
+            embedded, kv_cache = self.layers(embedded, kv_cache, positions, mask, adarms_cond, deterministic)
 
         assert all(e.dtype == jnp.dtype(self.embed_dtype) for e in embedded if e is not None)
 

@@ -5,6 +5,7 @@
 """
 
 import logging
+import os
 
 import einops
 import flax.nnx as nnx
@@ -114,19 +115,43 @@ class Pi0(_model.BaseModel):
         ar_mask = []
         tokens = []
         # 编码各相机图像.
-        for name in obs.images:
-            image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
-
-            tokens.append(image_tokens)
-            input_mask.append(
-                einops.repeat(
-                    obs.image_masks[name],
-                    "b -> b s",
-                    s=image_tokens.shape[1],
+        img_names = list(obs.images.keys())
+        if (
+            os.environ.get("BRAINCO_OPT_BATCH_SIGLIP", "0") == "1"
+            and len(img_names) > 1
+            and len({obs.images[n].shape for n in img_names}) == 1
+            and len({obs.images[n].dtype for n in img_names}) == 1
+        ):
+            bsz = obs.images[img_names[0]].shape[0]
+            stacked = jnp.concatenate([obs.images[n] for n in img_names], axis=0)
+            all_tokens, _ = self.PaliGemma.img(stacked, train=False)
+            seq_len = all_tokens.shape[1]
+            # Split back in exact camera order along batch axis
+            for idx, name in enumerate(img_names):
+                image_tokens = all_tokens[idx * bsz : (idx + 1) * bsz]
+                tokens.append(image_tokens)
+                input_mask.append(
+                    einops.repeat(
+                        obs.image_masks[name],
+                        "b -> b s",
+                        s=seq_len,
+                    )
                 )
-            )
-            # 图像 token 之间允许相互关注.
-            ar_mask += [False] * image_tokens.shape[1]
+                ar_mask += [False] * seq_len
+        else:
+            for name in img_names:
+                image_tokens, _ = self.PaliGemma.img(obs.images[name], train=False)
+
+                tokens.append(image_tokens)
+                input_mask.append(
+                    einops.repeat(
+                        obs.image_masks[name],
+                        "b -> b s",
+                        s=image_tokens.shape[1],
+                    )
+                )
+                # 图像 token 之间允许相互关注.
+                ar_mask += [False] * image_tokens.shape[1]
 
         # 加入语言 token.
         if obs.tokenized_prompt is not None:
