@@ -33,6 +33,8 @@ from typing import Literal, TypeAlias
 import einops
 import flax.linen as nn
 import jax
+from jax import lax
+from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 
 import openpi.models.lora as lora
@@ -156,6 +158,40 @@ class Embedder(nn.Module):
         return jnp.dot(x, self.input_embedding_table.T)
 
 
+
+def _resolve_gemma_remat_policy(mode: str):
+    mode = mode.strip()
+    if not mode:
+        return jax.checkpoint_policies.nothing_saveable
+    if mode == "none":
+        return None
+    if mode == "save_attn":
+        return jax.checkpoint_policies.save_only_these_names("attn_out")
+    if mode == "save_ff_gate":
+        return jax.checkpoint_policies.save_only_these_names("ff_gate")
+    if mode == "save_attn_ff_gate":
+        return jax.checkpoint_policies.save_only_these_names("attn_out", "ff_gate")
+    if mode == "save_mlp":
+        return jax.checkpoint_policies.save_only_these_names("attn_out", "ff_gate", "ff1")
+    if mode == "save_mlp_only":
+        return jax.checkpoint_policies.save_only_these_names("ff_gate", "ff1")
+    if mode == "offload_mlp":
+        return jax.checkpoint_policies.save_and_offload_only_these_names(
+            names_which_can_be_saved=["attn_out"],
+            names_which_can_be_offloaded=["ff_gate", "ff1"],
+            offload_src="device",
+            offload_dst="pinned_host",
+        )
+    if mode == "offload_ff_gate":
+        return jax.checkpoint_policies.save_and_offload_only_these_names(
+            names_which_can_be_saved=["attn_out"],
+            names_which_can_be_offloaded=["ff_gate"],
+            offload_src="device",
+            offload_dst="pinned_host",
+        )
+    return getattr(jax.checkpoint_policies, mode)
+
+
 @at.typecheck
 class Attention(nn.Module):
     """Attention module."""
@@ -200,56 +236,155 @@ class Attention(nn.Module):
                 k, v = kv_einsum("BSD,2KDH->2BSKH", x)
                 qkvs.append((q, k, v))
 
-        q, k, v = (jnp.concatenate(y, axis=1) for y in zip(*qkvs, strict=True))
-
-        q = _apply_rope(q, positions=positions)
-        q *= self.configs[0].head_dim ** -0.5
-
-        k = _apply_rope(k, positions=positions)
-
-        # should still be half-precision here (if input was half-precision)
-        assert q.dtype == k.dtype == v.dtype == dtype
-
-        if kv_cache is not None:
-            cache_k, cache_v = kv_cache
-            k = jnp.concatenate([cache_k, k], axis=1)
-            v = jnp.concatenate([cache_v, v], axis=1)
-
-        q = einops.rearrange(q, "B T (K G) H -> B T K G H", K=self.configs[0].num_kv_heads)
-        logits = jnp.einsum("BTKGH,BSKH->BKGTS", q, k, preferred_element_type=jnp.float32)
-
-        if attn_mask.shape != (q.shape[0], 1, q.shape[1], k.shape[1]):
-            raise ValueError(
-                f"Attention mask with shape {attn_mask.shape} but shapes for q and k are: {q.shape} and {k.shape}"
-            )
-
-        # big_neg = jnp.finfo(logits.dtype).min
+        fast_attn = os.environ.get("BRAINCO_OPT_GEMMA_FAST_ATTN", "").strip()
+        num_kv_heads = self.configs[0].num_kv_heads
+        num_heads = self.configs[0].num_heads
+        head_dim = self.configs[0].head_dim
         big_neg = -2.3819763e38  # See gemma/modules.py
-        masked_logits = jnp.where(attn_mask[:, :, None, :, :], logits, big_neg)
 
-        probs = jax.nn.softmax(masked_logits, axis=-1).astype(dtype)
+        if (
+            fast_attn == "prefix_lm"
+            and num_kv_heads == 1
+            and kv_cache is None
+            and len(xs) == 2
+            and xs[0] is not None
+            and xs[1] is not None
+        ):
+            # Zero-transpose GQA (K=1) Prefix-LM split:
+            # prefix attends to prefix via 1D valid mask; suffix attends to all tokens via 2D mask.
+            (q0, k0, v0), (q1, k1, v1) = qkvs
+            bsz, tp, _ = xs[0].shape
+            ts = xs[1].shape[1]
+            t_all = tp + ts
 
-        encoded = jnp.einsum("BKGTS,BSKH->BTKGH", probs, v)
-        encoded = einops.rearrange(encoded, "B T K G H -> B T (K G) H")
+            q0 = _apply_rope(q0, positions=positions[:, :tp]) * (head_dim ** -0.5)
+            k0 = _apply_rope(k0, positions=positions[:, :tp])
+            q1 = _apply_rope(q1, positions=positions[:, tp:]) * (head_dim ** -0.5)
+            k1 = _apply_rope(k1, positions=positions[:, tp:])
+            k = jnp.concatenate([k0, k1], axis=1)
+            v = jnp.concatenate([v0, v1], axis=1)
+            assert q0.dtype == q1.dtype == k.dtype == v.dtype == dtype
 
-        out = []
-        start = 0
-        for i, (x, config) in enumerate(zip(xs, self.configs, strict=True)):
-            if x is not None:
-                end = start + x.shape[1]
+            if attn_mask.shape != (bsz, 1, t_all, t_all):
+                raise ValueError(
+                    f"Attention mask with shape {attn_mask.shape} expected {(bsz, 1, t_all, t_all)}"
+                )
+
+            # Prefix: (B, Tp*H, D) @ (B, Tp, D)^T -> (B, Tp*H, Tp), zero transposes
+            k0_f = k0[:, :, 0, :]
+            v0_f = v0[:, :, 0, :]
+            p_mask = jnp.diagonal(attn_mask[:, 0, :tp, :tp], axis1=-2, axis2=-1)  # (B, Tp)
+            lp = lax.dot_general(
+                q0.reshape(bsz, tp * num_heads, head_dim),
+                k0_f,
+                (((2,), (2,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            )
+            pp = jax.nn.softmax(jnp.where(p_mask[:, None, :], lp, big_neg), axis=-1).astype(dtype)
+            enc0 = lax.dot_general(
+                pp, v0_f, (((2,), (1,)), ((0,), (0,))), preferred_element_type=dtype
+            ).reshape(bsz, tp, num_heads, head_dim)
+
+            # Suffix: (B, Ts*H, D) @ (B, T_all, D)^T -> (B, Ts, H, T_all), zero transposes
+            k_f = k[:, :, 0, :]
+            v_f = v[:, :, 0, :]
+            ls = lax.dot_general(
+                q1.reshape(bsz, ts * num_heads, head_dim),
+                k_f,
+                (((2,), (2,)), ((0,), (0,))),
+                preferred_element_type=jnp.float32,
+            ).reshape(bsz, ts, num_heads, t_all)
+            ps = jax.nn.softmax(jnp.where(attn_mask[:, 0, tp:, None, :], ls, big_neg), axis=-1).astype(dtype)
+            enc1 = lax.dot_general(
+                ps.reshape(bsz, ts * num_heads, t_all),
+                v_f,
+                (((2,), (1,)), ((0,), (0,))),
+                preferred_element_type=dtype,
+            ).reshape(bsz, ts, num_heads, head_dim)
+
+            encoded_parts = [enc0, enc1]
+            out = []
+            for i, (x, config, enc_i) in enumerate(zip(xs, self.configs, encoded_parts, strict=True)):
                 out_einsum = lora.Einsum(
                     shape=(config.num_heads, config.head_dim, config.width),
                     name=_name("attn_vec_einsum", i),
                     init_fn=nn.initializers.lecun_normal(in_axis=(-3, -2), out_axis=-1),
                     lora_config=config.lora_configs.get("attn"),
                 )
-                out.append(out_einsum("BTNH,NHD->BTD", encoded[:, start:end]))
-                start = end
-            else:
-                out.append(None)
+                out.append(out_einsum("BTNH,NHD->BTD", enc_i))
+        else:
+            q, k, v = (jnp.concatenate(y, axis=1) for y in zip(*qkvs, strict=True))
 
-        if os.environ.get("BRAINCO_OPT_GEMMA_REMAT", "") == "save_attn":
-            out = jax.tree.map(lambda t: jax.ad_checkpoint.checkpoint_name(t, "attn_out") if t is not None else None, out)
+            q = _apply_rope(q, positions=positions)
+            q *= head_dim ** -0.5
+
+            k = _apply_rope(k, positions=positions)
+
+            # should still be half-precision here (if input was half-precision)
+            assert q.dtype == k.dtype == v.dtype == dtype
+
+            if kv_cache is not None:
+                cache_k, cache_v = kv_cache
+                k = jnp.concatenate([cache_k, k], axis=1)
+                v = jnp.concatenate([cache_v, v], axis=1)
+
+            if fast_attn in ("full", "prefix_lm") and num_kv_heads == 1:
+                bsz, t_q, _, _ = q.shape
+                t_kv = k.shape[1]
+                if attn_mask.shape != (bsz, 1, t_q, t_kv):
+                    raise ValueError(
+                        f"Attention mask with shape {attn_mask.shape} but shapes for q and k are: {q.shape} and {k.shape}"
+                    )
+                k_f = k[:, :, 0, :]
+                v_f = v[:, :, 0, :]
+                logits = lax.dot_general(
+                    q.reshape(bsz, t_q * num_heads, head_dim),
+                    k_f,
+                    (((2,), (2,)), ((0,), (0,))),
+                    preferred_element_type=jnp.float32,
+                ).reshape(bsz, t_q, num_heads, t_kv)
+                masked_logits = jnp.where(attn_mask[:, 0, :, None, :], logits, big_neg)
+                probs = jax.nn.softmax(masked_logits, axis=-1).astype(dtype)
+                encoded = lax.dot_general(
+                    probs.reshape(bsz, t_q * num_heads, t_kv),
+                    v_f,
+                    (((2,), (1,)), ((0,), (0,))),
+                    preferred_element_type=dtype,
+                ).reshape(bsz, t_q, num_heads, head_dim)
+            else:
+                q = einops.rearrange(q, "B T (K G) H -> B T K G H", K=num_kv_heads)
+                logits = jnp.einsum("BTKGH,BSKH->BKGTS", q, k, preferred_element_type=jnp.float32)
+
+                if attn_mask.shape != (q.shape[0], 1, q.shape[1], k.shape[1]):
+                    raise ValueError(
+                        f"Attention mask with shape {attn_mask.shape} but shapes for q and k are: {q.shape} and {k.shape}"
+                    )
+
+                masked_logits = jnp.where(attn_mask[:, :, None, :, :], logits, big_neg)
+                probs = jax.nn.softmax(masked_logits, axis=-1).astype(dtype)
+                encoded = jnp.einsum("BKGTS,BSKH->BTKGH", probs, v)
+                encoded = einops.rearrange(encoded, "B T K G H -> B T (K G) H")
+
+            out = []
+            start = 0
+            for i, (x, config) in enumerate(zip(xs, self.configs, strict=True)):
+                if x is not None:
+                    end = start + x.shape[1]
+                    out_einsum = lora.Einsum(
+                        shape=(config.num_heads, config.head_dim, config.width),
+                        name=_name("attn_vec_einsum", i),
+                        init_fn=nn.initializers.lecun_normal(in_axis=(-3, -2), out_axis=-1),
+                        lora_config=config.lora_configs.get("attn"),
+                    )
+                    out.append(out_einsum("BTNH,NHD->BTD", encoded[:, start:end]))
+                    start = end
+                else:
+                    out.append(None)
+
+        _remat_tag = os.environ.get("BRAINCO_OPT_GEMMA_REMAT", "") + "," + os.environ.get("BRAINCO_OPT_GEMMA_TAIL_REMAT", "")
+        if "attn" in _remat_tag or "mlp" in _remat_tag or "offload" in _remat_tag:
+            out = [checkpoint_name(t, "attn_out") if t is not None else None for t in out]
+
         return out, (k, v)
 
 
@@ -361,28 +496,15 @@ class Module(nn.Module):
             name="embedder",
         )
         remat_mode = os.environ.get("BRAINCO_OPT_GEMMA_REMAT", "").strip()
-        if remat_mode == "none":
+        pol = _resolve_gemma_remat_policy(remat_mode)
+        if pol is None:
             block_cls = Block
-        elif remat_mode == "save_attn":
-            block_cls = nn.remat(
-                Block,
-                prevent_cse=False,
-                static_argnums=(5,),
-                policy=jax.checkpoint_policies.save_only_these_names("attn_out"),
-            )
-        elif remat_mode:
-            block_cls = nn.remat(
-                Block,
-                prevent_cse=False,
-                static_argnums=(5,),
-                policy=getattr(jax.checkpoint_policies, remat_mode),
-            )
         else:
             block_cls = nn.remat(
                 Block,
                 prevent_cse=False,
                 static_argnums=(5,),  # 0=self, 6=deterministic
-                policy=jax.checkpoint_policies.nothing_saveable,
+                policy=pol,
             )
         self.layers = nn.scan(
             block_cls,
@@ -438,31 +560,27 @@ class Module(nn.Module):
                 layer_params = jax.tree_util.tree_map_with_path(_cast_layer_weight, layer_params)
 
             depth = self.configs[0].depth
-            k_no = min(max(no_remat_k, 0), depth)
-            k_remat = depth - k_no
-            blk = Block(configs=self.configs, dropout=self.dropout, dropout_bdims=self.dropout_bdims)
-            remat_mode = os.environ.get("BRAINCO_OPT_GEMMA_REMAT", "").strip()
-            if remat_mode == "save_attn":
-                pol = jax.checkpoint_policies.save_only_these_names("attn_out")
-            elif remat_mode and remat_mode != "none":
-                pol = getattr(jax.checkpoint_policies, remat_mode)
-            else:
-                pol = jax.checkpoint_policies.nothing_saveable
+            k_tail = min(max(no_remat_k, 0), depth)
+            k_head = depth - k_tail
+            blk = Block(configs=self.configs, dropout=self.dropout, dropout_bdims=self.dropout_bdims, parent=None)
+            head_pol = _resolve_gemma_remat_policy(os.environ.get("BRAINCO_OPT_GEMMA_REMAT", ""))
+            tail_mode = os.environ.get("BRAINCO_OPT_GEMMA_TAIL_REMAT", "none").strip()
+            tail_pol = _resolve_gemma_remat_policy(tail_mode)
 
             def _step_raw(carry, p_i):
-                out_emb, out_kv = blk.apply({"params": p_i}, carry, None, positions, mask, adarms_cond, deterministic)
-                return out_emb, out_kv
+                return blk.apply({"params": p_i}, carry, None, positions, mask, adarms_cond, deterministic)
 
-            _step_remat = jax.checkpoint(_step_raw, policy=pol, prevent_cse=False)
+            _step_head = _step_raw if head_pol is None else jax.checkpoint(_step_raw, policy=head_pol, prevent_cse=False)
+            _step_tail = _step_raw if tail_pol is None else jax.checkpoint(_step_raw, policy=tail_pol, prevent_cse=False)
 
             kv_parts = []
-            if k_remat > 0:
-                p_head = jax.tree.map(lambda x: x[:k_remat], layer_params)
-                embedded, kv_head = jax.lax.scan(_step_remat, embedded, p_head)
+            if k_head > 0:
+                p_head = jax.tree.map(lambda x: x[:k_head], layer_params)
+                embedded, kv_head = jax.lax.scan(_step_head, embedded, p_head)
                 kv_parts.append(kv_head)
-            if k_no > 0:
-                p_tail = jax.tree.map(lambda x: x[k_remat:], layer_params)
-                embedded, kv_tail = jax.lax.scan(_step_raw, embedded, p_tail)
+            if k_tail > 0:
+                p_tail = jax.tree.map(lambda x: x[k_head:], layer_params)
+                embedded, kv_tail = jax.lax.scan(_step_tail, embedded, p_tail)
                 kv_parts.append(kv_tail)
             if len(kv_parts) == 1:
                 kv_cache = kv_parts[0]

@@ -145,19 +145,55 @@ class Encoder(nn.Module):
                     static_argnums=(2,),  # 0=self, 2=deterministic
                     policy=getattr(jax.checkpoint_policies, pol_name, None),
                 )
-            x, scan_out = nn.scan(
-                block,
-                variable_axes={"params": 0},
-                split_rngs={"params": True, "dropout": True},
-                in_axes=nn.broadcast,
-                length=self.depth,
-            )(
-                name="encoderblock",
-                dtype_mm=self.dtype_mm,
-                mlp_dim=self.mlp_dim,
-                num_heads=self.num_heads,
-                dropout=self.dropout,
-            )(x, deterministic)
+            sig_hoist = os.environ.get("BRAINCO_OPT_SIGLIP_HOIST_BF16", "0") == "1"
+            sig_no_remat_k = int(os.environ.get("BRAINCO_OPT_SIGLIP_NO_REMAT_LAYERS", "0") or "0")
+            if (sig_hoist or sig_no_remat_k > 0) and not self.is_mutable_collection("params") and deterministic:
+                # Ensure submodule params exist via variables lookup
+                enc_params = self.variables["params"]["encoderblock"]
+                if sig_hoist:
+                    target_dt = jnp.dtype(self.dtype_mm)
+                    def _cast_sig_w(path, v):
+                        pstr = "/".join(str(k.key) if hasattr(k, "key") else str(k) for k in path)
+                        if "LayerNorm" in pstr:
+                            return v
+                        return v.astype(target_dt)
+                    enc_params = jax.tree_util.tree_map_with_path(_cast_sig_w, enc_params)
+                blk = Encoder1DBlock(
+                    dtype_mm=self.dtype_mm,
+                    mlp_dim=self.mlp_dim,
+                    num_heads=self.num_heads,
+                    dropout=self.dropout,
+                    parent=None,
+                )
+                pol_name = remat_override or self.remat_policy
+                head_pol = None if remat_override == "none" else getattr(jax.checkpoint_policies, pol_name, None)
+                def _sig_raw(carry, p_i):
+                    return blk.apply({"params": p_i}, carry, True)
+                _sig_head = _sig_raw if head_pol is None else jax.checkpoint(_sig_raw, policy=head_pol, prevent_cse=False)
+                k_tail = min(max(sig_no_remat_k, 0), self.depth)
+                k_head = self.depth - k_tail
+                outs = []
+                if k_head > 0:
+                    x, o_h = jax.lax.scan(_sig_head, x, jax.tree.map(lambda a: a[:k_head], enc_params))
+                    outs.append(o_h)
+                if k_tail > 0:
+                    x, o_t = jax.lax.scan(_sig_raw, x, jax.tree.map(lambda a: a[k_head:], enc_params))
+                    outs.append(o_t)
+                scan_out = outs[0] if len(outs) == 1 else jax.tree.map(lambda a, b: jnp.concatenate([a, b], axis=0), outs[0], outs[1])
+            else:
+                x, scan_out = nn.scan(
+                    block,
+                    variable_axes={"params": 0},
+                    split_rngs={"params": True, "dropout": True},
+                    in_axes=nn.broadcast,
+                    length=self.depth,
+                )(
+                    name="encoderblock",
+                    dtype_mm=self.dtype_mm,
+                    mlp_dim=self.mlp_dim,
+                    num_heads=self.num_heads,
+                    dropout=self.dropout,
+                )(x, deterministic)
             for lyr in range(self.depth):
                 out[f"block{lyr:02d}"] = jax.tree.map(lambda o, lyr=lyr: o[lyr], scan_out)
         else:
