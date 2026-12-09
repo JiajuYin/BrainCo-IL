@@ -214,8 +214,14 @@ def _from_experiment_payload(payload: dict[str, Any], path: Path) -> training_co
     if int(payload.get("schema_version", CONFIG_SCHEMA_VERSION)) != CONFIG_SCHEMA_VERSION:
         raise RuntimeError(f"unsupported experiment schema in {path}")
     base = str(payload.get("base", "")).strip().lower()
+    if base == "phoenix_mwa":
+        raise ValueError(
+            f"experiment base 'phoenix_mwa' uses the PyTorch/DeepSpeed backend ({path}); "
+            "run via `python scripts/train.py <yaml> --gpus 0,1 --opt-preset final` "
+            "or `python -m wam.brainco.cli`"
+        )
     if base not in ("pi05", "act", "diffusion"):
-        raise ValueError(f"experiment base must be 'pi05', 'act' or 'diffusion', got {base!r} ({path})")
+        raise ValueError(f"experiment base must be 'pi05', 'act', 'diffusion', or 'phoenix_mwa', got {base!r} ({path})")
 
     experiment = dict(payload.get("experiment", {}) or {})
     policy = dict(payload.get("policy", {}) or {})

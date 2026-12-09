@@ -19,6 +19,13 @@ import platform
 from typing import Any
 import warnings
 
+if __name__ == "__main__":
+    from openpi.training.phoenix_dispatch import maybe_dispatch_train_cli
+
+    _phoenix_exit_code = maybe_dispatch_train_cli()
+    if _phoenix_exit_code is not None:
+        raise SystemExit(_phoenix_exit_code)
+
 warnings.filterwarnings(
     "ignore",
     message="The pynvml package is deprecated.*",

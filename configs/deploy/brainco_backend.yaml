@@ -1,0 +1,8 @@
+schema_version: 1
+backends:
+  phoenix_mwa_brainco:
+    display_name: Phoenix-MWA BrainCo
+    command:
+      - python
+      - -m
+      - openpi.deploy.policy_inferencer

@@ -36,6 +36,11 @@ def serve(checkpoint: str | Path, *, protocol_in=None, protocol_out=None) -> Non
     protocol_in = sys.stdin.buffer if protocol_in is None else protocol_in
     protocol_out = sys.stdout.buffer if protocol_out is None else protocol_out
     contract = load_policy_contract(checkpoint)
+    if str(contract.get("generated_by", "")).startswith("Phoenix-MWA"):
+        from wam.deploy.policy_inferencer import serve as serve_phoenix  # noqa: PLC0415
+
+        serve_phoenix(checkpoint, protocol_in, protocol_out)
+        return
     train_config = None
     policy = None
     inference_strategy = "standard"

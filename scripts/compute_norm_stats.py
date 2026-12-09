@@ -5,6 +5,13 @@ will compute the mean and standard deviation of the data in the dataset and save
 to the config assets directory.
 """
 
+if __name__ == "__main__":
+    from openpi.training.phoenix_dispatch import maybe_dispatch_norm_stats_cli
+
+    _phoenix_exit_code = maybe_dispatch_norm_stats_cli()
+    if _phoenix_exit_code is not None:
+        raise SystemExit(_phoenix_exit_code)
+
 import numpy as np
 import tqdm
 import tyro

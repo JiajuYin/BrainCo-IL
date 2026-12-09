@@ -1,0 +1,32 @@
+# Human-authored experiment file for Phoenix-MWA (Joint96 World-Action Model).
+# Joint names and camera bindings are resolved from LeRobot v2.1 metadata.
+schema_version: 1
+base: phoenix_mwa
+
+experiment:
+  name: phoenix_mwa_revotron_revo3_56d_ah32
+  dataset: /path/to/lerobot_v2.1_dataset
+  prepared: /path/to/prepared_phoenix_dataset
+  output: /path/to/output/phoenix_mwa_run
+
+policy:
+  groups: [left_arm, right_arm, left_hand, right_hand]
+  action_horizon: 32
+
+training:
+  global_batch_size: 16
+  micro_batch_size: 1
+  epochs: 20
+  learning_rate: 5.0e-5
+  seed: 42
+  num_workers: 4
+  num_inference_steps: 10
+  training_time_rtc:
+    enabled: true
+    max_delay_steps: 16
+
+assets:
+  pretrain: /path/to/phoenix_pretrain/pretrain_256013.pt
+  common_root: /path/to/phoenix_common_assets
+  csvae: /path/to/phoenix_encoders/csvae.pt
+  dino: /path/to/phoenix_encoders/dino110k.pt

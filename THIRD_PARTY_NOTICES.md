@@ -36,3 +36,48 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Phoenix-MWA (`src/wam/`)
+
+`src/wam/` integrates the `post-train` branch of
+[Anyverse-Dynamics/Phoenix-MWA](https://github.com/Anyverse-Dynamics/Phoenix-MWA)
+(upstream commit `ceaa571`) with BrainCo 56D/RTC deployment integration and
+ResearchBoost-Agent infrastructure optimizations (`src/wam/optimizations.py`,
+`src/wam/model/modules/mot/compiled_layer.py`).
+
+Upstream Phoenix-MWA original source code is licensed under the MIT License
+(see `LICENSES/Phoenix-MWA-MIT.txt` and `LICENSES/Phoenix-MWA-NOTICE.txt`).
+Bundled third-party components inside `src/wam/` retain their original licenses:
+
+- **Hugging Face LeRobot** (`src/wam/datasets/lerobot/lerobot/`): Apache License 2.0
+  (`LICENSES/Apache-2.0.txt`).
+- **PyTorch3D rotation conversions** (`src/wam/datasets/lerobot/utils/rotation.py`):
+  BSD License (`LICENSES/PyTorch3D.txt`), Copyright (c) Meta Platforms, Inc. and affiliates.
+- **FastWAM encoder attribution**: `LICENSES/FastWAM-encoder-LICENSE`.
+- **StarVLA attribution**: `src/wam/third_party/dino_runtime/STARVLA-LICENSE`.
+- **DINOv3**: DINOv3 License at `src/wam/third_party/dino_runtime/dinov3/LICENSE.md`.
+
+```text
+MIT License
+
+Copyright (c) 2026 OpenPhoenix team
+Copyright (c) 2026 Anyverse Dynamics
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
