@@ -93,8 +93,8 @@ uv run python -m openpi.deploy.export_checkpoint --checkpoint /absolute/checkpoi
 See [the Phoenix-MWA guide](docs/phoenix_mwa.md) for architecture, data preparation,
 multi-GPU DeepSpeed training, checkpoint export, and `revo_deploy` protocol v1 serving,
 and [the RBA optimization report](docs/phoenix_mwa_optimization.md) for verified kernel
-and training infrastructure benchmarks (**`1.88x` E2E / `2.82x` GPU micro-step speedup**,
-`max_z = 0.039 <= 3.0`, strict BF16 + FP32 master precision, all optimizations opt-in via
+and training infrastructure benchmarks (official bracketed `ref0 -> cand -> ref1`: **`1.91x` E2E / `2.70x` GPU micro-step speedup**,
+`max_z = 0.045 <= 3.0`, switches-OFF `PASS_N0`, strict BF16 + FP32 master precision, all optimizations opt-in via
 `--opt-preset final` or `PHOENIX_OPT_*` env vars).
 
 ## Core layout

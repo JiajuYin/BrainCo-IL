@@ -25,6 +25,18 @@ This document records the profiling-driven infrastructure optimization of `Phoen
 
 > **Note on Multi-GPU Throughput**: The single-GPU frozen judge includes a fixed `~2.51 s` CPU FP32 AdamW step per 8 micro-steps (Amdahl ceiling). On multi-GPU DeepSpeed ZeRO-1 (where sharded AdamW runs on GPU with `PHOENIX_OPT_FUSED_ADAMW=1` and `PHOENIX_OPT_DS_OVERLAP=1`), the **`2.82x` GPU micro-step speedup** translates directly to real wall-clock training throughput.
 
+
+## 2b. Official Final Verification (Switches-OFF `N0` + Bracketed `ref0 -> cand -> ref1`)
+
+Run on idle NVIDIA A100-SXM4-80GB (`GPU 7`, `FREEZE_VERIFIED_OK`, `evaluator_sha256 = c84cc3e804aee0607328892c8fb63c475229525412141c5a11ccfaa025e02641`):
+
+| Check | Result | Key Metrics |
+|---|---|---|
+| **Switches-OFF Parity (`--quick`)** | **`PASS_N0`** | `0/1653` param diffs (`6.02B` params), `0/3306` grad diffs, `0/39` FP32 opt diffs, `rng_exact = true` |
+| **Bracketed Timing (`ref0 -> cand -> ref1`)** | **`PASS` (`1.9134x` E2E)** | `ref0 = 9.8747 s`, **`cand = 5.0956 s`**, `ref1 = 9.6251 s` (`ref_mean = 9.7499 s`, `ref_drift = 2.56% <= 5.0%`, `min_speedup = 1.0512x`, `compiles_in_windows = 0`) |
+| **Bracketed GPU Micro-Step** | **`2.6988x`** | `887.25 ms -> 328.76 ms/micro` (`fwd = 183.89 ms`, `bwd = 144.87 ms`, `peak_alloc = 31.11 GiB`, `energy = 149.98 J/sample`) |
+| **Gate 3 Statistical 3σ Check (12 updates)** | **`PASS (N1)`** | **`max_z = 0.0454 <= 3.0`** (`loss_tail_mean z = 0.00051`, `loss_video z = 0.00125`, `loss_action z = 0.00061`, `param_delta_l2 z = 0.00711`, `grad_norm z = 0.04538`) |
+
 ## 3. Profiling Before vs. After (Kineto, 2 Micro-Steps on A100-80GB)
 
 | Metric | Baseline | Final (`PHOENIX_OPT_PRESET=final`) | Change |

@@ -9,7 +9,7 @@ import os
 
 _PRESETS: dict[str, dict[str, str]] = {
     "off": {},
-    # RBA-verified optimal BF16 + FP32-master switch set (1.884x E2E, 2.819x GPU micro-step, max_z=0.039 <= 3.0).
+    # RBA-verified optimal BF16 + FP32-master switch set (official ref->cand->ref: 1.913x E2E, 2.699x GPU micro-step, max_z=0.045 <= 3.0, switches-OFF PASS_N0).
     "final": {
         "PHOENIX_OPT_CKPT": "off",
         "PHOENIX_OPT_ATTN_BACKEND": "sdpa",
