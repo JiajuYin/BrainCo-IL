@@ -216,7 +216,7 @@ def test_phoenix_optimizations_default_off_and_final_preset(monkeypatch):
         "PHOENIX_OPT_COMPILE_VISUAL": "default",
         "PHOENIX_OPT_COMPILE_MOT": "layer",
         "PHOENIX_OPT_FUSED_ADAMW": "1",
-        "PHOENIX_OPT_DS_OVERLAP": "1",
+        "PHOENIX_OPT_DS_OVERLAP": "0",
     }
 
     # Individual switches override the preset.

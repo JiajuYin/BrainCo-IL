@@ -78,10 +78,7 @@ def launch(experiment, gpu_ids, smoke_updates=None, detect_anomaly=False, opt_pr
     ds = read_json(REPO / 'scripts/ds_configs/ds_joint96_posttrain_zero1.json')
     ds.update(train_batch_size=cfg['brainco']['global_batch_size'],
               train_micro_batch_size_per_gpu=cfg['batch_size'], gradient_accumulation_steps=cfg['gradient_accumulation_steps'])
-    use_ds_overlap = _phoenix_ds_overlap() or (
-        bool(opt_preset) and str(opt_preset).lower() == 'final'
-        and os.environ.get('PHOENIX_OPT_DS_OVERLAP', '').lower() not in {'0', 'false', 'off', 'no'}
-    )
+    use_ds_overlap = _phoenix_ds_overlap()
     if use_ds_overlap:
         zero_cfg = ds.setdefault('zero_optimization', {})
         zero_cfg['overlap_comm'] = True

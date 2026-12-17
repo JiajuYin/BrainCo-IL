@@ -80,4 +80,4 @@ All switches live in `src/wam/optimizations.py`. Setting `PHOENIX_OPT_PRESET=fin
 | `PHOENIX_OPT_COMPILE_VISUAL` | `off` | `default` | Applies `torch.compile(backend="inductor", dynamic=False)` to frozen stateless `Wan2.2_VAE`, `DINOv3`, and `CSVAE` encoders. |
 | `PHOENIX_OPT_COMPILE_MOT` | `off` | `layer` | Single-graph shared-parameter `torch.compile(fullgraph=True)` functional MoT layer (`src/wam/model/modules/mot/compiled_layer.py`) compiled once and reused across all 30 VideoDiT + 30 ActionDiT blocks (`3.94x` MoT fwd, `3.80x` bwd, `0` recompiles). |
 | `PHOENIX_OPT_FUSED_ADAMW` | `0` | `1` | Enables `torch.optim.AdamW(..., fused=True)` when parameters reside on CUDA. |
-| `PHOENIX_OPT_DS_OVERLAP` | `0` | `1` | Enables DeepSpeed ZeRO `overlap_comm: true` and `contiguous_gradients: true` in generated `deepspeed.json`. |
+| `PHOENIX_OPT_DS_OVERLAP` | `0` | `0` | Opt-in DeepSpeed ZeRO `overlap_comm: true` + `contiguous_gradients: true` (kept OFF in `final` preset: causes severe stall under ZeRO-1 `GAS=8` with bounded optimizer groups). |

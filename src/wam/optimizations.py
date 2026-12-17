@@ -20,7 +20,7 @@ _PRESETS: dict[str, dict[str, str]] = {
         "PHOENIX_OPT_COMPILE_VISUAL": "default",
         "PHOENIX_OPT_COMPILE_MOT": "layer",
         "PHOENIX_OPT_FUSED_ADAMW": "1",
-        "PHOENIX_OPT_DS_OVERLAP": "1",
+        "PHOENIX_OPT_DS_OVERLAP": "0",
     },
 }
 
