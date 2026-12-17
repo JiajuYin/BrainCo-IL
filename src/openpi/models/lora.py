@@ -1,8 +1,10 @@
 import math
+import os
 import re
 
 import flax.linen as nn
 import flax.struct as struct
+from jax.ad_checkpoint import checkpoint_name
 import jax.numpy as jnp
 
 import openpi.shared.array_typing as at
@@ -128,6 +130,9 @@ class FeedForward(nn.Module):
             self.w_gating[0],
             None if self.w_gating_lora is None else (self.w_gating_lora[0][0], self.w_gating_lora[1][0]),
         )
+        _remat_tag = os.environ.get("BRAINCO_OPT_GEMMA_REMAT", "") + "," + os.environ.get("BRAINCO_OPT_GEMMA_TAIL_REMAT", "")
+        if "ff_gate" in _remat_tag or "mlp" in _remat_tag:
+            ff_gate = checkpoint_name(ff_gate, "ff_gate")
         gate_value = nn.gelu(ff_gate)
 
         ff1 = self._dot(
@@ -135,6 +140,8 @@ class FeedForward(nn.Module):
             self.w_gating[1],
             None if self.w_gating_lora is None else (self.w_gating_lora[0][1], self.w_gating_lora[1][1]),
         )
+        if "mlp" in _remat_tag or "offload" in _remat_tag:
+            ff1 = checkpoint_name(ff1, "ff1")
         activations = gate_value * ff1
 
         outputs = self._dot(activations, self.w_linear, self.w_linear_lora)

@@ -15,6 +15,7 @@
 """A refactored and simplified ViT adoptation for Pi, taken from big_vision."""
 
 from collections.abc import Sequence
+import os
 
 import flax.linen as nn
 import jax
@@ -85,11 +86,20 @@ class Encoder1DBlock(nn.Module):
         out = {}
         x = sharding.activation_sharding_constraint(x)
         y = nn.LayerNorm(dtype=self.dtype_mm)(x)
+        attn_kwargs = {}
+        if os.environ.get("BRAINCO_OPT_SIGLIP_CUDNN_ATTN", "0") == "1":
+            def _cudnn_attn_fn(query, key, value, bias=None, mask=None, broadcast_dropout=True,
+                               dropout_rng=None, dropout_rate=0.0, deterministic=True,
+                               dtype=None, precision=None, module=None, **kw):
+                assert bias is None and mask is None and dropout_rate == 0.0
+                return jax.nn.dot_product_attention(query, key, value, implementation="cudnn")
+            attn_kwargs["attention_fn"] = _cudnn_attn_fn
         y = out["sa"] = nn.MultiHeadDotProductAttention(
             num_heads=self.num_heads,
             kernel_init=nn.initializers.xavier_uniform(),
             deterministic=deterministic,
             dtype=self.dtype_mm,
+            **attn_kwargs,
         )(y, y)
         y = sharding.activation_sharding_constraint(y)
         y = nn.Dropout(rate=self.dropout)(y, deterministic)
@@ -124,12 +134,17 @@ class Encoder(nn.Module):
         out = {}
 
         if self.scan:
-            block = nn.remat(
-                Encoder1DBlock,
-                prevent_cse=False,
-                static_argnums=(2,),  # 0=self, 2=deterministic
-                policy=getattr(jax.checkpoint_policies, self.remat_policy, None),
-            )
+            remat_override = os.environ.get("BRAINCO_OPT_SIGLIP_REMAT", "").strip()
+            if remat_override == "none":
+                block = Encoder1DBlock
+            else:
+                pol_name = remat_override or self.remat_policy
+                block = nn.remat(
+                    Encoder1DBlock,
+                    prevent_cse=False,
+                    static_argnums=(2,),  # 0=self, 2=deterministic
+                    policy=getattr(jax.checkpoint_policies, pol_name, None),
+                )
             x, scan_out = nn.scan(
                 block,
                 variable_axes={"params": 0},

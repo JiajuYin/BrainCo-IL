@@ -15,6 +15,7 @@ import numpy as np
 from openpi.deploy.contract import load_policy_contract
 from openpi.deploy.protocol import recv_frame
 from openpi.deploy.protocol import send_frame
+from openpi.policies.brainco_cameras import resolve_camera_bindings
 
 
 class _ValidateImages:
@@ -35,6 +36,11 @@ def serve(checkpoint: str | Path, *, protocol_in=None, protocol_out=None) -> Non
     protocol_in = sys.stdin.buffer if protocol_in is None else protocol_in
     protocol_out = sys.stdout.buffer if protocol_out is None else protocol_out
     contract = load_policy_contract(checkpoint)
+    if str(contract.get("generated_by", "")).startswith("Phoenix-MWA"):
+        from wam.deploy.policy_inferencer import serve as serve_phoenix  # noqa: PLC0415
+
+        serve_phoenix(checkpoint, protocol_in, protocol_out)
+        return
     train_config = None
     policy = None
     inference_strategy = "standard"
@@ -47,7 +53,7 @@ def serve(checkpoint: str | Path, *, protocol_in=None, protocol_out=None) -> Non
         message_type = str(message.get("type", "")).upper()
         try:
             if message_type == "DESCRIBE":
-                strategies = list(contract.get("inference_strategies", ["standard", "rtc"]))
+                strategies = list(contract.get("inference_strategies", ["standard"]))
                 send_frame(
                     protocol_out,
                     {
@@ -70,16 +76,17 @@ def serve(checkpoint: str | Path, *, protocol_in=None, protocol_out=None) -> Non
 
                     config_io.validate_checkpoint_id(checkpoint, contract["checkpoint_id"])
                     train_config = config_io.load_train_config(checkpoint)
-                    policy = policy_config.create_trained_policy(
+                    candidate_policy = policy_config.create_trained_policy(
                         train_config,
                         checkpoint,
                         repack_transforms=transforms.Group(inputs=(_ValidateImages(),)),
                         sample_kwargs=_sample_kwargs(train_config),
                     )
                     inference_strategy, rtc_config, rtc_initial_delay_steps = _parse_inference_config(
-                        message.get("inference_config"), policy, train_config
+                        message.get("inference_config"), candidate_policy, train_config
                     )
-                    _warmup_if_requested(policy, contract, message)
+                    _warmup_if_requested(candidate_policy, contract, message)
+                    policy = candidate_policy
                 send_frame(
                     protocol_out,
                     {
@@ -178,18 +185,10 @@ def _build_policy_observation(observation: dict[str, Any], contract: dict[str, A
         "observation/state": np.concatenate(parts).astype(np.float32, copy=False),
         "prompt": str(observation.get("task", "")),
     }
-    camera_bindings = {
-        "observation.images.cam_head": "observation/image",
-        "observation.images.cam_left_wrist": "observation/left_wrist_image",
-        "observation.images.cam_right_wrist": "observation/right_wrist_image",
-    }
-    for key in contract["required_cameras"]:
+    camera_bindings = resolve_camera_bindings(contract["required_cameras"])
+    for policy_key, key in camera_bindings.items():
         if key not in images:
             raise ValueError(f"observation missing camera {key!r}")
-        try:
-            policy_key = camera_bindings[key]
-        except KeyError as exc:
-            raise ValueError(f"BrainCo inferencer does not support camera key {key!r}") from exc
         result[policy_key] = np.asarray(images[key])
     return result
 
@@ -197,6 +196,10 @@ def _build_policy_observation(observation: dict[str, Any], contract: dict[str, A
 def _group_actions(actions: np.ndarray, contract: dict[str, Any]) -> dict[str, np.ndarray]:
     if actions.ndim != 2:
         raise ValueError(f"policy actions must be [steps, dim], got {actions.shape}")
+    if actions.shape[0] != int(contract["chunk_steps"]):
+        raise ValueError(f"policy chunk length {actions.shape[0]} differs from contract {contract['chunk_steps']}")
+    if not np.all(np.isfinite(actions)):
+        raise ValueError("policy actions contain non-finite values")
     groups: dict[str, np.ndarray] = {}
     offset = 0
     for group, names in contract["output_joint_groups"].items():

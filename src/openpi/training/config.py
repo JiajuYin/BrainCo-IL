@@ -107,6 +107,10 @@ class DataConfig:
     # action_horizon 决定;如果 LeRobot 数据集使用其他动作键,需要修改此项.
     action_sequence_keys: Sequence[str] = ("actions",)
 
+    # Raw model inputs to project from LeRobot; None preserves generic datasets.
+    # Loader bookkeeping columns are retained separately.
+    dataset_feature_keys: Sequence[str] | None = None
+
     # 为 true 时,使用 LeRobot 数据集 task 生成 prompt.
     prompt_from_task: bool = False
 
@@ -152,6 +156,14 @@ class ModelTransformFactory(GroupFactory):
                             _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
                             discrete_state_input=model_config.discrete_state_input,
                         ),
+                        _transforms.PadStatesAndActions(model_config.action_dim),
+                    ],
+                )
+            case _model.ModelType.DIFFUSION:
+                return _transforms.Group(
+                    inputs=[
+                        _transforms.ResizeImages(model_config.image_size, model_config.image_size),
+                        _transforms.DropPrompt(),
                         _transforms.PadStatesAndActions(model_config.action_dim),
                     ],
                 )
@@ -241,6 +253,8 @@ class LeRobotBrainCoDataConfig(DataConfigFactory):
     arm_dof: int = 7
     hand_dof: int = 21
     head_camera_key: str = "observation.images.stereo_right"
+    left_wrist_camera_key: str = "observation.images.cam_left_wrist"
+    right_wrist_camera_key: str = "observation.images.cam_right_wrist"
     revo3_eef_joint_hand_to_joint_hand: bool = False
     # 原始数据集中的 action 键名;LeRobot loader 会在 repack transform 前使用.
     action_sequence_keys: Sequence[str] = ("action",)
@@ -254,8 +268,8 @@ class LeRobotBrainCoDataConfig(DataConfigFactory):
                 _transforms.RepackTransform(
                     {
                         "observation/image": self.head_camera_key,
-                        "observation/left_wrist_image": "observation.images.cam_left_wrist",
-                        "observation/right_wrist_image": "observation.images.cam_right_wrist",
+                        "observation/left_wrist_image": self.left_wrist_camera_key,
+                        "observation/right_wrist_image": self.right_wrist_camera_key,
                         "observation/state": "observation.state",
                         "actions": "action",
                         "prompt": "prompt",
@@ -266,6 +280,22 @@ class LeRobotBrainCoDataConfig(DataConfigFactory):
 
         input_transforms = []
         if self.policy_io.dataset_state_indices is not None:
+            # Dataset vectors may have the same width but a different group
+            # order. Force the metadata permutation at the dataset-only repack
+            # boundary; named inference already supplies compact model order.
+            repack_transform = repack_transform.push(
+                inputs=[
+                    brainco_policy.SelectPolicyFeatures(
+                        state_indices=self.policy_io.dataset_state_indices,
+                        action_indices=(
+                            self.policy_io.dataset_action_indices
+                            if self.policy_io.dataset_action_indices is not None
+                            else self.policy_io.dataset_state_indices
+                        ),
+                        force_selection=True,
+                    )
+                ],
+            )
             input_transforms.append(
                 brainco_policy.SelectPolicyFeatures(
                     state_indices=self.policy_io.dataset_state_indices,
@@ -309,6 +339,13 @@ class LeRobotBrainCoDataConfig(DataConfigFactory):
             data_transforms=data_transforms,
             model_transforms=model_transforms,
             action_sequence_keys=self.action_sequence_keys,
+            dataset_feature_keys=(
+                "observation.state",
+                *self.action_sequence_keys,
+                self.head_camera_key,
+                self.left_wrist_camera_key,
+                self.right_wrist_camera_key,
+            ),
         )
 
 
